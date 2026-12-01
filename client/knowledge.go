@@ -28,6 +28,7 @@ type Knowledge struct {
 	TenantID         uint64          `json:"tenant_id"`
 	KnowledgeBaseID  string          `json:"knowledge_base_id"`
 	TagID            string          `json:"tag_id"`
+	Tags             []Tag           `json:"tags"`
 	Type             string          `json:"type"`
 	Title            string          `json:"title"`
 	Description      string          `json:"description"`
@@ -45,6 +46,7 @@ type Knowledge struct {
 	FilePath         string          `json:"file_path"`
 	StorageSize      int64           `json:"storage_size"`
 	Metadata         json.RawMessage `json:"metadata"` // Extensible metadata for storing machine information, paths, etc.
+	CustomMetadata   json.RawMessage `json:"custom_metadata"`
 	CreatedAt        time.Time       `json:"created_at"`
 	UpdatedAt        time.Time       `json:"updated_at"`
 	ProcessedAt      *time.Time      `json:"processed_at"`
@@ -92,7 +94,9 @@ type KnowledgeProcessOverrides struct {
 	ParserEngineOverrides map[string]string `json:"parser_engine_overrides,omitempty"`
 	SummaryEnabled        *bool             `json:"summary_enabled,omitempty"`
 
-	ParserEngineRules        []ParserEngineRule        `json:"parser_engine_rules,omitempty"`
+	// ParserEngineRules inherits when nil and resets to the server's
+	// type-level defaults when explicitly empty.
+	ParserEngineRules        []ParserEngineRule        `json:"parser_engine_rules,omitzero"`
 	ChunkingConfig           *ChunkingConfig           `json:"chunking_config,omitempty"`
 	EnableMultimodel         *bool                     `json:"enable_multimodel,omitempty"`
 	VLMConfig                *VLMConfig                `json:"vlm_config,omitempty"`
@@ -845,10 +849,12 @@ func (c *Client) UpdateImageInfo(ctx context.Context,
 
 // CreateManualKnowledgeRequest contains the parameters for creating a manual Markdown knowledge entry.
 type CreateManualKnowledgeRequest struct {
-	Title   string `json:"title"`
-	Content string `json:"content"`
-	TagID   string `json:"tag_id,omitempty"`
-	Channel string `json:"channel,omitempty"`
+	// TagIDs replaces TagID when nonempty. TagID remains supported for single-tag callers.
+	TagIDs  []string `json:"tag_ids,omitempty"`
+	Title   string   `json:"title"`
+	Content string   `json:"content"`
+	TagID   string   `json:"tag_id,omitempty"`
+	Channel string   `json:"channel,omitempty"`
 }
 
 // UpdateManualKnowledgeRequest contains the parameters for updating a manual Markdown knowledge entry.
@@ -868,9 +874,32 @@ type BatchUpdateKnowledgeTagsRequest struct {
 	TagIDs []string `json:"tag_ids"`
 }
 
+// MarshalJSON translates legacy single-tag updates to the server's tag arrays.
+func (r BatchUpdateKnowledgeTagsRequest) MarshalJSON() ([]byte, error) {
+	type requestAlias BatchUpdateKnowledgeTagsRequest
+	updates := make(map[string][]string, len(r.Updates))
+	for id, tag := range r.Updates {
+		updates[id] = []string{}
+		if tag != nil {
+			updates[id] = []string{*tag}
+		}
+	}
+	return json.Marshal(struct {
+		requestAlias
+		Updates map[string][]string `json:"updates,omitempty"`
+	}{requestAlias: requestAlias(r), Updates: updates})
+}
+
 // CreateManualKnowledge creates a knowledge entry from manual Markdown content.
 func (c *Client) CreateManualKnowledge(ctx context.Context, knowledgeBaseID string, request *CreateManualKnowledgeRequest) (*Knowledge, error) {
 	path := fmt.Sprintf("/api/v1/knowledge-bases/%s/knowledge/manual", knowledgeBaseID)
+	if request != nil {
+		body := *request
+		if len(body.TagIDs) == 0 && body.TagID != "" {
+			body.TagIDs = []string{body.TagID}
+		}
+		request = &body
+	}
 	resp, err := c.doRequest(ctx, http.MethodPost, path, request, nil)
 	if err != nil {
 		return nil, err
