@@ -274,7 +274,7 @@ import {
 import botmsg from './components/botmsg.vue';
 import usermsg from './components/usermsg.vue';
 import { getMessageList, getSession, forkSession, rewindSession, createConversationShare } from "@/api/chat/index";
-import { resolveForkAffordance } from './forkPoint';
+import { forkableMessageIds } from './forkPoint';
 import { rewindSkipMessage } from './rewindNotice';
 import { rewindPrefillText, rewindBlockedByOutgoingWork, canReplaceRewindTranscript, shouldApplyRewindLocally, rewindHistoryHasMore, keepMessagesThroughRewindPoint, rewindableMessageIds, rewindHttpConflictCode, rewindConflictI18nKey } from './rewindView';
 import { getSuggestedQuestions } from "@/api/agent/index";
@@ -527,9 +527,15 @@ watch(backgroundWorkStamp, (stamp, previous) => {
     refreshBackgroundWork().catch(() => {});
 });
 
+// Derive every row's fork state once per render. Asking per rendered row costs
+// two transcript scans each and re-runs on every streamed token.
+const forkableIds = computed(() =>
+    isAutomationSession.value ? new Set() : forkableMessageIds(messagesList),
+)
+
 function forkAffordanceOf(messageId) {
     if (isAutomationSession.value || !messageId) return { canFork: false }
-    return resolveForkAffordance(messagesList, messageId)
+    return { canFork: forkableIds.value.has(messageId) }
 }
 
 // One pass over the transcript per render instead of two per rendered row:

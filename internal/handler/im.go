@@ -86,6 +86,10 @@ func (h *IMHandler) CreateIMChannel(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if err := im.ValidateCredentialsJSON(req.Credentials); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 
 	channel := &im.IMChannel{
 		TenantID:    tenantID,
@@ -96,7 +100,7 @@ func (h *IMHandler) CreateIMChannel(c *gin.Context) {
 		OutputMode:  req.OutputMode,
 		Locale:      locale,
 		SessionMode: req.SessionMode,
-		Credentials: req.Credentials,
+		Credentials: im.Credentials(req.Credentials),
 		Enabled:     true,
 	}
 	// The route guard passes an agent it cannot find in this workspace; both
@@ -128,8 +132,8 @@ func (h *IMHandler) CreateIMChannel(c *gin.Context) {
 			channel.OutputMode = "stream"
 		}
 	}
-	if channel.Credentials == nil {
-		channel.Credentials = types.JSON("{}")
+	if im.IsEmptyOrNullCredentials(channel.Credentials) {
+		channel.Credentials = im.Credentials("{}")
 	}
 
 	if err := h.imService.CreateChannel(channel); err != nil {
@@ -142,7 +146,7 @@ func (h *IMHandler) CreateIMChannel(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"data": channel})
+	c.JSON(http.StatusOK, gin.H{"data": im.SummarizeIMChannel(*channel)})
 }
 
 // ListIMChannels lists all IM channels for an agent.
@@ -238,6 +242,7 @@ func (h *IMHandler) UpdateIMChannel(c *gin.Context) {
 		return
 	}
 
+	originalMode := channel.Mode
 	if req.Name != nil {
 		channel.Name = *req.Name
 	}
@@ -265,13 +270,23 @@ func (h *IMHandler) UpdateIMChannel(c *gin.Context) {
 			return
 		}
 	}
+	credentialsUpdated := false
 	if req.Credentials != nil {
-		merged, err := mergeIMCredentials(channel.Credentials, req.Credentials)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid credentials"})
+		if err := im.ValidateCredentialsJSON(req.Credentials); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		channel.Credentials = merged
+		if !im.IsEmptyCredentialsObject(req.Credentials) {
+			merged, changed, err := mergeIMCredentials(channel.Credentials, req.Credentials)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid credentials"})
+				return
+			}
+			if changed {
+				channel.Credentials = merged
+				credentialsUpdated = true
+			}
+		}
 	}
 	if req.Enabled != nil {
 		channel.Enabled = *req.Enabled
@@ -287,34 +302,48 @@ func (h *IMHandler) UpdateIMChannel(c *gin.Context) {
 		}
 	}
 
-	if err := h.imService.UpdateChannel(channel); err != nil {
-		logger.Errorf(c.Request.Context(), "[IM] Update channel failed: %v", err)
-		if strings.HasPrefix(err.Error(), "duplicate_bot:") {
-			c.JSON(http.StatusConflict, gin.H{"error": strings.TrimPrefix(err.Error(), "duplicate_bot: ")})
+	var updateErr error
+	if credentialsUpdated {
+		updateErr = h.imService.UpdateChannel(channel)
+	} else {
+		updateErr = h.imService.UpdateChannelMetadata(channel, channel.Mode != originalMode)
+	}
+	if updateErr != nil {
+		logger.Errorf(c.Request.Context(), "[IM] Update channel failed: %v", updateErr)
+		if errors.Is(updateErr, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
+			return
+		}
+		if strings.HasPrefix(updateErr.Error(), "duplicate_bot:") {
+			c.JSON(http.StatusConflict, gin.H{"error": strings.TrimPrefix(updateErr.Error(), "duplicate_bot: ")})
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update channel"})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"data": channel})
+	c.JSON(http.StatusOK, gin.H{"data": im.SummarizeIMChannel(*channel)})
 }
 
 // mergeIMCredentials overlays incoming credential fields on the stored ones.
 // List responses never carry credentials, so the edit form submits blanks for
 // secrets it cannot see; a blank or null field keeps the stored value instead
 // of wiping it (e.g. a WeChat bot_token that only a QR rebind can recreate).
-// ponytail: a field cannot be cleared to "" through update; delete and
-// recreate the channel if that is ever needed.
-func mergeIMCredentials(existing, incoming types.JSON) (types.JSON, error) {
+// The returned boolean is false when incoming carries no non-empty fields, so
+// callers can treat blank-only submissions as metadata-only updates without
+// rewriting encrypted credentials at rest.
+// Note: a field cannot be cleared to "" through update; delete and recreate
+// the channel if that is ever needed.
+func mergeIMCredentials(existing im.Credentials, incoming types.JSON) (im.Credentials, bool, error) {
 	in := map[string]any{}
 	if err := json.Unmarshal(incoming, &in); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	out := map[string]any{}
 	if len(existing) > 0 {
 		_ = json.Unmarshal(existing, &out)
 	}
+	changed := false
 	for k, v := range in {
 		if v == nil {
 			continue
@@ -323,12 +352,16 @@ func mergeIMCredentials(existing, incoming types.JSON) (types.JSON, error) {
 			continue
 		}
 		out[k] = v
+		changed = true
+	}
+	if !changed {
+		return existing, false, nil
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return types.JSON(b), nil
+	return im.Credentials(b), true, nil
 }
 
 func normalizeIMLocale(locale string) (string, error) {
@@ -406,11 +439,15 @@ func (h *IMHandler) ToggleIMChannel(c *gin.Context) {
 
 	channel, err := h.imService.ToggleChannel(channelID, tenantID)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to toggle channel"})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"data": channel})
+	c.JSON(http.StatusOK, gin.H{"data": im.SummarizeIMChannel(*channel)})
 }
 
 func writeIMCallbackACK(c *gin.Context, platform string) {
