@@ -31,7 +31,7 @@ services:
     volumes:
       - redis_data_dev:/data
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD}
-    restart: always
+    restart: unless-stopped
     networks:
       - WeKnora-network-dev
 
@@ -217,7 +217,7 @@ services:
     ports:
       - "7474:7474"
       - "7687:7687"
-    restart: always
+    restart: unless-stopped
     networks:
       - WeKnora-network-dev
     profiles:
