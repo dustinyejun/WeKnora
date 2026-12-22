@@ -243,6 +243,9 @@
                 </t-alert>
               </div>
 
+              <!-- Derived source sections are never copied into the root editor. -->
+              <WikiSourceNotes v-if="!editingPage" :page="selectedPage" :resolved-titles="sourceNoteTitles" />
+
               <!-- Page footer: backlinks + sources -->
               <footer v-if="!editingPage && (selectedPage.in_links?.length || parsedSourceRefs.length)"
                 class="wiki-reader-footer">
@@ -455,6 +458,7 @@ import WikiDocumentRecovery from './WikiDocumentRecovery.vue'
 import WikiSidebar from './WikiSidebar.vue'
 import { useWikiReaderNavigation } from './useWikiReaderNavigation'
 import { sanitizeMarkdownHTML } from '@/utils/security'
+import WikiSourceNotes from './WikiSourceNotes.vue'
 import WikiMarkdownBody from './WikiMarkdownBody.vue'
 import WikiEmptyState from './WikiEmptyState.vue'
 import picturePreview from '@/components/picture-preview.vue'
@@ -690,6 +694,8 @@ const parsedSourceRefs = computed(() => {
   if (!selectedPage.value?.source_refs?.length) return []
   return selectedPage.value.source_refs.map(parseSourceRefEntry)
 })
+
+const sourceNoteTitles = computed(() => new Map(parsedSourceRefs.value.map(ref => [ref.id, ref.title])))
 
 async function hydrateSourceRefTitles(refs: string[]) {
   const ids = refs.filter((ref) => ref.indexOf('|') < 0 && !sourceRefTitleCache[ref])
@@ -1110,7 +1116,9 @@ async function savePageEdit(versionOverride?: number) {
     sidebar.value?.updatePageTitle(slug, updated.title)
     if (!selectedPage.value || !isCurrentEdit(slug, draft)) return
     // Updates omit the display-only titles; retain the current detail map.
+    const refreshNotes = selectedPage.value.contribution_version !== updated.contribution_version
     selectedPage.value = { ...selectedPage.value, ...updated }
+    if (refreshNotes) void refreshSelectedPage()
     editingPage.value = false
     editConflictVersion.value = null
     MessagePlugin.success(t('knowledgeEditor.wikiBrowser.editSaveSuccess'))
@@ -1177,6 +1185,7 @@ function openRevisionDrawer() {
 function onPageReverted(page: WikiPage) {
   if (selectedPage.value?.slug !== page.slug) return
   selectedPage.value = page
+  if (page.contribution_version) void refreshSelectedPage()
   editingPage.value = false
   sidebar.value?.updatePageTitle(page.slug, page.title)
 }
